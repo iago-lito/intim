@@ -8,13 +8,13 @@ local I = require("intim.state")
 local lang = "lua"
 
 --------------------------------------------------------------------------------
---- Retrieve (root) identifiers and paths like `a.b.c`.
+--- Retrieve identifiers and paths like `a.b.c`, including "free" roots eg. `a`.
 
----@alias Paths table<string, boolean> Store as unique "a.b.c" chains. TODO: add type info.
----@alias Identifiers table<string, boolean> The `a` in the above, or just `c`.
+---@alias Paths table<string, boolean> Store as unique "a.b.c" chains.
+---TODO: collect type information instead of 'bool' in the above
 
 local queries = {
-  ids = [[;query
+  free = [[;query
     ((identifier) @id
     (#not-has-parent? @id dot_index_expression))
   ]],
@@ -28,17 +28,20 @@ for k, p in pairs(queries) do
   queries[k] = vim.treesitter.query.parse("lua", p)
 end
 
----@return Identifiers, Paths
+---@return Paths
 function M.collect()
   local tree = vim.treesitter.get_parser():parse()[1]:root()
   ---@type fun(node:TSNode):string
   local function text(node) return vim.treesitter.get_node_text(node, 0, {}) end
-  local roots = {} ---@type Identifiers
   local paths = {} ---@type Paths
-  for _, node, _, _ in queries.ids:iter_captures(tree, 0) do
+
+  -- Collect free roots first.
+  for _, node, _, _ in queries.free:iter_captures(tree, 0) do
     local name = text(node)
-    roots[name] = true
+    paths[name] = true
   end
+
+  -- Then collect actual field accesses paths.
   for _, node, _, _ in queries.paths:iter_captures(tree, 0) do
     -- Check path for identifier-purity:
     -- chains like a.b.c.method_call().d.e are truncated.
@@ -59,11 +62,11 @@ function M.collect()
       node = child
     end
     if not impure then
-      roots[root] = true
+      paths[root] = true
       paths[full] = true
     end
   end
-  return roots, paths
+  return paths
 end
 
 --------------------------------------------------------------------------------
@@ -101,30 +104,6 @@ function M.start_coloring(paths)
     last_pattern = k
   end
 
-  -- XXX: construct with the following.
-  local example_path = "a:var.b:err.c:var"
-  function try_coloring()
-    local nest = ((((a).b).c).x).y
-    local all = a
-    local all = a.b
-    local all = a.b.c
-    local one = a.x
-    local one = a.x.y
-    local one = a.x.y.a
-    local two = a.b.x
-    local two = a.b.x.y
-    local two = a.b.x.y.a
-    local thr = a.b.c.x
-    local thr = a.b.c.x.y
-    local thr = a.b.c.x.y.a
-    local none = x.a
-    local none = x.a.y
-    local none = x.a.b
-    local none = x.a.b.y
-    local none = x.a.b.c
-    local none = x.a.b.c.y
-  end
-
   -- For a path like `a.b.c`, construct queries to highlight:
   --   (1) Free-standing `a` identifiers (excluding `x.a`).
   --   (2) Toplevel `a.*` table accesses.
@@ -136,53 +115,61 @@ function M.start_coloring(paths)
   ---@type table<string, string> {path: query}
   local quers = {}
 
-  local steps = "" -- Assemble as as we iterate on input path.
-  local prev ---@type string? The query constructed on previous step.
-  for _, bit in ipairs(str.split(example_path, ".")) do
-    local step, type = unpack(str.split(bit, ":"))
-    steps = prev and (steps .. "." .. step) or step ---@type string
+  for path, _ in pairs(paths) do
+    local steps = "" -- Assemble as as we iterate on input path.
+    local prev ---@type string? The query constructed on previous step.
+    for i, step in ipairs(str.split(path, ".")) do
+      steps = prev and (steps .. "." .. step) or step ---@type string
 
-    -- Replacements for placeholders in generated query.
-    local pat, reps =
-      "%$%a+", {
-        -- Identifier for reference and type-based coloring.
-        ["$ID"] = "intim." .. type .. "." .. steps,
-        ["$STEP"] = step,
-        ["$EX"] = "", -- Possible extension.
-      }
+      local type = paths[steps]
+      -- XXX: until we actually carry types along paths
+      type = (i % 2 ~= 0) and "var" or "err"
 
-    -- Generic query for the identifier in this step.
-    local id = trim([[;query
+      -- Replacements for placeholders in generated query.
+      local pat, reps =
+        "%$%a+", {
+          -- Identifier for reference and type-based coloring.
+          ["$ID"] = "intim." .. type .. "." .. steps,
+          ["$STEP"] = step,
+          ["$EX"] = "", -- Possible extension.
+        }
+
+      -- Generic query for the identifier in this step.
+      local id = trim([[;query
       ((identifier) @$ID $EX (#eq? @$ID "$STEP") (#set! priority 200))
     ]])
 
-    -- Toplevel steps are special.
-    if prev == nil then
-      -- Record as a plain id for the next queries to be built.
-      prev = id:gsub(pat, reps)
+      -- Toplevel steps are special.
+      if prev == nil then
+        -- Record as a plain id for the next queries to be built.
+        prev = id:gsub(pat, reps)
 
-      if quers[steps] == nil then
-        -- Although generate queries (1) and (2) if required.
-        local q1 = trim([[;query
+        if quers[steps] == nil then
+          -- Although generate queries (1) and (2) if required.
+          local q1 = trim([[;query
           (dot_index_expression table: $ROOT)
         ]]):gsub("%$ROOT", prev)
 
-        reps["$EX"] = trim([[;query
+          reps["$EX"] = trim([[;query
           (#not-has-parent? @$ID dot_index_expression)
         ]]):gsub(pat, reps)
-        local q2 = id:gsub(pat, reps)
+          local q2 = id:gsub(pat, reps)
 
-        quers[steps] = q1 .. "\n" .. q2
-      end
-    else
-      -- All (sub)fields levels are queries (3).
-      local q3 = trim([[;query
+          quers[steps] = q1 .. "\n" .. q2
+        end
+      else
+        -- All (sub)fields levels are queries (3).
+        local q3 = trim([[;query
         (dot_index_expression
           table: $PREV
           field: $FIELD)
-      ]]):gsub(pat, { ["$PREV"] = prev, ["$FIELD"] = id:gsub(pat, reps) })
-      quers[steps] = q3
-      prev = q3
+      ]]):gsub(
+          pat,
+          { ["$PREV"] = prev, ["$FIELD"] = id:gsub(pat, reps) }
+        )
+        quers[steps] = q3
+        prev = q3
+      end
     end
   end
 
@@ -224,9 +211,8 @@ vim.cmd.highlight({ "link", "@intim.var", "DiffText", bang = true })
 vim.cmd.highlight({ "link", "@intim.err", "Error", bang = true })
 
 -- DEBUG.
-vim.keymap.set({ "n" }, "UP", M.collect)
 vim.keymap.set({ "n" }, "TT", function()
-  local roots, paths = M.collect()
+  local paths = M.collect()
   M.start_coloring(paths)
 end)
 vim.keymap.set({ "n" }, "tt", M.end_coloring)
