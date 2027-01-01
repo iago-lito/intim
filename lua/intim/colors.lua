@@ -7,7 +7,7 @@ local I = require("intim.state")
 
 local lang = "lua"
 
---------------------------------------------------------------------------------
+--==============================================================================
 --- Retrieve identifiers and paths like `a.b.c`, including "free" roots eg. `a`.
 
 ---@alias Paths table<string, boolean> Store as unique "a.b.c" chains.
@@ -210,11 +210,41 @@ end
 vim.cmd.highlight({ "link", "@intim.var", "DiffText", bang = true })
 vim.cmd.highlight({ "link", "@intim.err", "Error", bang = true })
 
+--==============================================================================
+-- Investigate communication from the interpreter back here,
+-- directing `tmux pipe-panel` into a nvim uv pipe ?
+
+function M.try_pipe()
+  local path = vim.fs.joinpath(I.data, "tmux.pipe")
+  vim.fn.system({ "mkfifo", path })
+  -- HERE: how to asynchronously read from it now?
+  local fd = assert(
+    vim.uv.fs_open(path, "r+", 438),
+    "Could not open pipe at " .. vim.inspect(path)
+  )
+  local poll = assert(
+    vim.uv.new_poll(fd),
+    "Could not create pipe for .." .. vim.inspect(path)
+  )
+  poll:start("w", function(e, data)
+    if e then
+      error(e)
+    elseif data then
+      vim.print("data: " .. vim.inspect(data))
+    else
+      vim.print("disconnected")
+    end
+  end)
+end
+
+--==============================================================================
 -- DEBUG.
+
 vim.keymap.set({ "n" }, "TT", function()
   local paths = M.collect()
   M.start_coloring(paths)
 end)
 vim.keymap.set({ "n" }, "tt", M.end_coloring)
+vim.keymap.set({ "n" }, "tt", M.try_pipe)
 
 return M
